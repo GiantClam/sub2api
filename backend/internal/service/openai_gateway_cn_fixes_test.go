@@ -12,7 +12,6 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +78,45 @@ func TestCalculateOpenAIRecordUsageCost_EmptyCandidatesIsPricingUnavailable(t *t
 	require.Error(t, err)
 	require.True(t, isUsagePricingUnavailableError(err),
 		"空候选必须按无价可循处理（上层零成本落账），而不是丢弃整条 usage 记录: %v", err)
+}
+
+// 硅基流动 Qwen3-Embedding-8B 走 /v1/embeddings：修前无兜底价 → 生产
+// WARN openai_usage.pricing_missing_record_zero_cost 按 0 成本记账。
+// 补兜底价后必须能算出 token 成本（$0.04/MTok），且不再是 pricing unavailable。
+func TestCalculateOpenAIRecordUsageCost_Qwen3EmbeddingFallback(t *testing.T) {
+	svc := &OpenAIGatewayService{billingService: newTestBillingService()}
+	apiKey := &APIKey{Group: &Group{ID: 1, Platform: PlatformOpenAI}}
+	result := &OpenAIForwardResult{Model: "Qwen/Qwen3-Embedding-8B"}
+
+	cost, err := svc.calculateOpenAIRecordUsageCost(
+		context.Background(), result, apiKey, []string{"Qwen/Qwen3-Embedding-8B"},
+		1.0, 1.0, 1.0, 1.0, UsageTokens{InputTokens: 1000}, "", nil, false, time.Time{},
+	)
+	require.NoError(t, err)
+	require.False(t, isUsagePricingUnavailableError(err),
+		"补兜底价后不得再按无价可循处理: %v", err)
+	require.NotNil(t, cost)
+	require.InDelta(t, 1000*0.04e-6, cost.TotalCost, 1e-12)
+}
+
+// 硅基流动 Qwen3-Reranker-8B 走 /v1/rerank（OpenAI 兼容 reranker，用量仅输入
+// token）：修前无兜底价 → 生产 WARN openai_usage.pricing_missing_record_zero_cost
+// 按 0 成本记账。补兜底价后必须能算出 token 成本（$0.04/MTok），且不再是
+// pricing unavailable。
+func TestCalculateOpenAIRecordUsageCost_Qwen3RerankerFallback(t *testing.T) {
+	svc := &OpenAIGatewayService{billingService: newTestBillingService()}
+	apiKey := &APIKey{Group: &Group{ID: 1, Platform: PlatformOpenAI}}
+	result := &OpenAIForwardResult{Model: "Qwen/Qwen3-Reranker-8B"}
+
+	cost, err := svc.calculateOpenAIRecordUsageCost(
+		context.Background(), result, apiKey, []string{"Qwen/Qwen3-Reranker-8B"},
+		1.0, 1.0, 1.0, 1.0, UsageTokens{InputTokens: 1000}, "", nil, false, time.Time{},
+	)
+	require.NoError(t, err)
+	require.False(t, isUsagePricingUnavailableError(err),
+		"补兜底价后不得再按无价可循处理: %v", err)
+	require.NotNil(t, cost)
+	require.InDelta(t, 1000*0.04e-6, cost.TotalCost, 1e-12)
 }
 
 func TestResponsesStreamingFromNativeAnthropic_ClientDisconnectDrainsUsage(t *testing.T) {
@@ -255,7 +293,7 @@ func TestIsCNProviderConcurrencyLimit403_ExactClassification(t *testing.T) {
 
 func TestHandle403_OtherCNProviderWithKimiConcurrencyMessageUsesNormalPolicy(t *testing.T) {
 	repo := &rateLimitAccountRepoStub{}
-	counter := &openAI403CounterCacheStub{counts: []int64{3}}
+	counter := &openAI403CounterCacheStub{counts: []int64{4}}
 	blocker := &runtimeBlockRecorder{}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	service.SetOpenAI403CounterCache(counter)
@@ -268,15 +306,17 @@ func TestHandle403_OtherCNProviderWithKimiConcurrencyMessageUsesNormalPolicy(t *
 	)
 
 	require.True(t, shouldDisable)
-	require.Zero(t, repo.setErrorCalls, "normal OpenAI-compatible 403 policy stays temporary")
+	require.Zero(t, repo.setErrorCalls)
 	require.Equal(t, 1, repo.tempCalls)
+	require.Contains(t, repo.lastTempReason, "consecutive_403=4")
+	require.Zero(t, repo.rateLimitedCalls)
 	require.Empty(t, counter.counts, "normal CN 403 policy must consume the counter result")
 	require.Equal(t, []string{"openai_403_temp"}, blocker.reasons, "the Kimi-specific runtime block must not apply")
 }
 
 func TestHandle403_CNProviderConcurrencyLimitAlwaysUsesTemporaryCooldown(t *testing.T) {
 	repo := &rateLimitAccountRepoStub{}
-	counter := &openAI403CounterCacheStub{counts: []int64{3}}
+	counter := &openAI403CounterCacheStub{counts: []int64{4}}
 	blocker := &runtimeBlockRecorder{}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	service.SetOpenAI403CounterCache(counter)
@@ -290,17 +330,17 @@ func TestHandle403_CNProviderConcurrencyLimitAlwaysUsesTemporaryCooldown(t *test
 
 	require.True(t, shouldDisable, "the request must still fail over to another account")
 	require.Equal(t, 0, repo.setErrorCalls)
-	require.Equal(t, 1, repo.tempCalls)
-	require.Contains(t, repo.lastTempReason, cnConcurrencyLimitReasonPrefix)
-	require.Equal(t, []int64{3}, counter.counts, "transient concurrency 403 must bypass the generic 403 counter")
+	require.Equal(t, 0, repo.tempCalls)
+	require.Equal(t, 1, repo.rateLimitedCalls)
+	require.Equal(t, []int64{4}, counter.counts, "transient concurrency 403 must bypass the generic 403 counter")
 	require.Len(t, blocker.accounts, 1)
-	require.Equal(t, cnConcurrencyLimitReasonPrefix, blocker.reasons[0])
+	require.Equal(t, "429_fallback", blocker.reasons[0])
 	require.True(t, blocker.until[0].After(time.Now()))
 }
 
 func TestHandle403_KimiConcurrencyLimitRepositoryFailureKeepsRuntimeBlock(t *testing.T) {
-	repo := &rateLimitAccountRepoStub{tempErr: errors.New("repository unavailable")}
-	counter := &openAI403CounterCacheStub{counts: []int64{3}}
+	repo := &kimiConcurrencyRateLimitFailureRepo{}
+	counter := &openAI403CounterCacheStub{counts: []int64{4}}
 	blocker := &runtimeBlockRecorder{}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	service.SetOpenAI403CounterCache(counter)
@@ -313,18 +353,19 @@ func TestHandle403_KimiConcurrencyLimitRepositoryFailureKeepsRuntimeBlock(t *tes
 	)
 
 	require.True(t, shouldDisable, "the current request must fail over even when persistence fails")
-	require.Equal(t, 1, repo.tempCalls, "the temporary cooldown should still be persisted when possible")
+	require.Equal(t, 1, repo.rateLimitedCalls, "the rate limit cooldown should still be persisted when possible")
+	require.Zero(t, repo.tempCalls)
 	require.Equal(t, 0, repo.setErrorCalls, "persistence failure must not fall back to permanent account error")
-	require.Equal(t, []int64{3}, counter.counts, "persistence failure must not enter the generic 403 counter path")
+	require.Equal(t, []int64{4}, counter.counts, "persistence failure must not enter the generic 403 counter path")
 	require.Len(t, blocker.accounts, 1, "the in-memory runtime block must survive repository failure")
 	require.Same(t, account, blocker.accounts[0])
-	require.Equal(t, cnConcurrencyLimitReasonPrefix, blocker.reasons[0])
+	require.Equal(t, "429_fallback", blocker.reasons[0])
 	require.True(t, blocker.until[0].After(time.Now()))
 }
 
-func TestHandle403_CNProviderNearMatchRetainsNormalCooldownPolicy(t *testing.T) {
+func TestHandle403_CNProviderNearMatchUsesNormalCooldown(t *testing.T) {
 	repo := &rateLimitAccountRepoStub{}
-	counter := &openAI403CounterCacheStub{counts: []int64{3}}
+	counter := &openAI403CounterCacheStub{counts: []int64{4}}
 	service := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
 	service.SetOpenAI403CounterCache(counter)
 	account := &Account{ID: 404, Platform: PlatformKimi, Type: AccountTypeAPIKey}
@@ -335,6 +376,8 @@ func TestHandle403_CNProviderNearMatchRetainsNormalCooldownPolicy(t *testing.T) 
 	)
 
 	require.True(t, shouldDisable)
-	require.Zero(t, repo.setErrorCalls, "non-exact 403 must remain a bounded cooldown")
+	require.Zero(t, repo.setErrorCalls)
 	require.Equal(t, 1, repo.tempCalls)
+	require.Contains(t, repo.lastTempReason, "consecutive_403=4")
+	require.Zero(t, repo.rateLimitedCalls)
 }

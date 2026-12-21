@@ -2,7 +2,9 @@ package routes
 
 import (
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"os"
@@ -14,19 +16,25 @@ import (
 )
 
 const (
-	cheapBuddyInternalPath       = "/api/internal/cheapbuddy/identity"
-	cheapBuddyBillingReservePath = "/api/internal/cheapbuddy/billing/reserve"
-	cheapBuddyBillingCapturePath = "/api/internal/cheapbuddy/billing/capture"
-	cheapBuddyBillingReleasePath = "/api/internal/cheapbuddy/billing/release"
-	cheapBuddyMaxBodyBytes       = 4 << 10
-	cheapBuddyDefaultQuotaPerUSD = 500000.0
+	cheapBuddyInternalPath         = "/api/internal/cheapbuddy/identity"
+	cheapBuddyMediaPermissionsPath = "/api/internal/cheapbuddy/media-model-permissions"
+	cheapBuddyBillingReservePath   = "/api/internal/cheapbuddy/billing/reserve"
+	cheapBuddyBillingCapturePath   = "/api/internal/cheapbuddy/billing/capture"
+	cheapBuddyBillingReleasePath   = "/api/internal/cheapbuddy/billing/release"
+	cheapBuddyMaxBodyBytes         = 4 << 10
+	cheapBuddyDefaultQuotaPerUSD   = 500000.0
 )
 
 // RegisterCheapBuddyInternalRoutes exposes the private identity and billing
 // bridge used by CheapBuddy Relay. The billing repository supplies the same
 // transactional, idempotent balance hold semantics used by native Sub2API
 // batch-image billing.
-func RegisterCheapBuddyInternalRoutes(r gin.IRoutes, apiKeyService *service.APIKeyService, billingRepository service.UsageBillingRepository) {
+func RegisterCheapBuddyInternalRoutes(
+	r gin.IRoutes,
+	apiKeyService *service.APIKeyService,
+	billingRepository service.UsageBillingRepository,
+	subscriptionService *service.SubscriptionService,
+) {
 	serviceToken := strings.TrimSpace(os.Getenv("SUB2API_RELAY_SERVICE_TOKEN"))
 	if serviceToken == "" || apiKeyService == nil || billingRepository == nil {
 		return
@@ -62,9 +70,99 @@ func RegisterCheapBuddyInternalRoutes(r gin.IRoutes, apiKeyService *service.APIK
 		})
 	})
 
+	registerCheapBuddyMediaPermissionsRoute(r, serviceToken, apiKeyService, subscriptionService)
+
 	registerCheapBuddyBillingRoute(r, cheapBuddyBillingReservePath, serviceToken, billingRepository, quotaPerUSD, cheapBuddyBillingOperationReserve)
 	registerCheapBuddyBillingRoute(r, cheapBuddyBillingCapturePath, serviceToken, billingRepository, quotaPerUSD, cheapBuddyBillingOperationCapture)
 	registerCheapBuddyBillingRoute(r, cheapBuddyBillingReleasePath, serviceToken, billingRepository, quotaPerUSD, cheapBuddyBillingOperationRelease)
+}
+
+func registerCheapBuddyMediaPermissionsRoute(
+	r gin.IRoutes,
+	serviceToken string,
+	apiKeyService *service.APIKeyService,
+	subscriptionService *service.SubscriptionService,
+) {
+	r.POST(cheapBuddyMediaPermissionsPath, func(c *gin.Context) {
+		if !constantTimeBearerMatch(c.GetHeader("Authorization"), serviceToken) {
+			c.Status(http.StatusUnauthorized)
+			return
+		}
+
+		body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, cheapBuddyMaxBodyBytes))
+		var request struct {
+			APIKey string   `json:"api_key"`
+			Models []string `json:"models"`
+		}
+		if err != nil || json.Unmarshal(body, &request) != nil || strings.TrimSpace(request.APIKey) == "" || len(request.Models) == 0 || len(request.Models) > 32 {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		for _, model := range request.Models {
+			if model == "" || len(model) > 200 || strings.TrimSpace(model) != model {
+				c.Status(http.StatusBadRequest)
+				return
+			}
+		}
+
+		apiKey, user, err := apiKeyService.ValidateKey(c.Request.Context(), strings.TrimSpace(request.APIKey))
+		if err != nil || apiKey == nil || user == nil || apiKey.ID <= 0 || user.ID <= 0 || apiKey.UserID != user.ID {
+			c.Status(http.StatusUnauthorized)
+			return
+		}
+		group := apiKey.Group
+		// A missing group is ambiguous: Relay must not interpret it as an
+		// unrestricted allowlist. Match gateway key expiry and group semantics.
+		if apiKey.IsExpired() || apiKey.IsQuotaExhausted() || apiKey.GroupID == nil || group == nil || group.ID <= 0 || *apiKey.GroupID != group.ID || !group.IsActive() {
+			c.Status(http.StatusForbidden)
+			return
+		}
+		if !group.IsSubscriptionType() && !user.CanBindGroup(group.ID, group.IsExclusive) {
+			c.Status(http.StatusForbidden)
+			return
+		}
+		if group.IsSubscriptionType() {
+			if subscriptionService == nil {
+				c.Status(http.StatusForbidden)
+				return
+			}
+			subscription, err := subscriptionService.GetActiveSubscription(c.Request.Context(), user.ID, group.ID)
+			if err != nil || subscription == nil {
+				c.Status(http.StatusForbidden)
+				return
+			}
+			needsMaintenance, validateErr := subscriptionService.ValidateAndCheckLimits(subscription, group)
+			if needsMaintenance {
+				refreshed, maintenanceErr := subscriptionService.EnsureWindowMaintenance(c.Request.Context(), subscription)
+				if maintenanceErr != nil || refreshed == nil {
+					c.Status(http.StatusInternalServerError)
+					return
+				}
+				subscription = refreshed
+				_, validateErr = subscriptionService.ValidateAndCheckLimits(subscription, group)
+			}
+			if validateErr != nil {
+				status := http.StatusForbidden
+				if errors.Is(validateErr, service.ErrDailyLimitExceeded) ||
+					errors.Is(validateErr, service.ErrWeeklyLimitExceeded) ||
+					errors.Is(validateErr, service.ErrMonthlyLimitExceeded) {
+					status = http.StatusTooManyRequests
+				}
+				c.Status(status)
+				return
+			}
+		}
+
+		// Evaluate group rights directly: the public text catalog also intersects
+		// provider mappings and therefore cannot authorize Relay-only media.
+		allowed := make([]string, 0, len(request.Models))
+		for _, model := range request.Models {
+			if group.ModelAllowlist.Allows(model) {
+				allowed = append(allowed, model)
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"models": allowed})
+	})
 }
 
 type cheapBuddyBillingOperation string

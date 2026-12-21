@@ -104,7 +104,7 @@
                   <span class="text-gray-500 dark:text-gray-400">{{ t('payment.creditedBalance') }}</span>
                   <span :class="bonusQuote.percent > 0 ? 'font-semibold text-gray-900 dark:text-white' : 'text-gray-900 dark:text-white'">{{ formatLedgerAmount(creditedAmount, localeCode) }}</span>
                 </div>
-                <p v-if="balanceUsdToCnyRate > 0" class="border-t border-gray-200 pt-2 text-xs text-gray-500 dark:border-dark-600 dark:text-gray-400">
+                <p v-if="balanceUsdToCnyRate > 0 || balanceRechargeMultiplier !== 1" class="border-t border-gray-200 pt-2 text-xs text-gray-500 dark:border-dark-600 dark:text-gray-400">
                   {{ t('payment.rechargeRatePreview', { rate: balanceUsdToCnyRate.toFixed(2), multiplier: balanceRechargeMultiplier.toFixed(2) }) }}
                 </p>
               </div>

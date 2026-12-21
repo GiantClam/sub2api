@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -156,6 +157,15 @@ func (s *APIKeyService) invalidateLocalAuthCache(cacheKey string) {
 	if s == nil {
 		return
 	}
+	if digest, rotated := strings.CutPrefix(cacheKey, rotationInvalidationPrefix); rotated {
+		cacheKey = digest
+		// A lookup started before the write can repopulate both caches after
+		// eviction. Cover the maximum TTL jitter and the outbox safety pass.
+		if _, loaded := s.rotatedKeyDigests.LoadOrStore(digest, struct{}{}); !loaded {
+			ttl := 2*(s.authCfg.l1TTL+s.authCfg.l2TTL) + authInvalidationSafetyDelay
+			time.AfterFunc(ttl, func() { s.rotatedKeyDigests.Delete(digest) })
+		}
+	}
 	if s.authCacheL1 != nil {
 		s.authCacheL1.Del(cacheKey)
 	}
@@ -197,6 +207,9 @@ func (s *APIKeyService) authCacheKey(key string) string {
 }
 
 func (s *APIKeyService) getAuthCacheEntry(ctx context.Context, cacheKey string) (*APIKeyAuthCacheEntry, bool) {
+	if _, rotated := s.rotatedKeyDigests.Load(cacheKey); rotated {
+		return &APIKeyAuthCacheEntry{NotFound: true}, true
+	}
 	if s.authCacheL1 != nil {
 		if val, ok := s.authCacheL1.Get(cacheKey); ok {
 			if entry, ok := val.(*APIKeyAuthCacheEntry); ok {
@@ -251,19 +264,12 @@ func (s *APIKeyService) setAuthCacheEntry(ctx context.Context, cacheKey string, 
 	_ = s.cache.SetAuthCache(ctx, cacheKey, entry, s.authCfg.jitterTTL(ttl))
 }
 
-func (s *APIKeyService) deleteAuthCache(ctx context.Context, cacheKey string) {
-	if s.authCacheL1 != nil {
-		s.authCacheL1.Del(cacheKey)
-	}
-	if s.authNegativeCacheL1 != nil {
-		s.authNegativeCacheL1.Del(cacheKey)
-	}
+func (s *APIKeyService) deleteAuthCache(ctx context.Context, cacheKey string) error {
+	s.invalidateLocalAuthCache(cacheKey)
 	if s.cache == nil {
-		return
+		return nil
 	}
-	_ = s.cache.DeleteAuthCache(ctx, cacheKey)
-	// Publish invalidation message to other instances
-	_ = s.cache.PublishAuthCacheInvalidation(ctx, cacheKey)
+	return errors.Join(s.cache.DeleteAuthCache(ctx, cacheKey), s.cache.PublishAuthCacheInvalidation(ctx, cacheKey))
 }
 
 func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey string) (*APIKeyAuthCacheEntry, error) {

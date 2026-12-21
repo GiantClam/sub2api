@@ -259,6 +259,22 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 	builder := client.APIKey.Update().
 		Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil()).
 		SetUpdatedAt(now)
+	if fields.PreviousKey != "" {
+		if key.GroupID == nil || *key.GroupID <= 0 {
+			return service.ErrAPIKeyNotFound
+		}
+		builder.Where(
+			apikey.UserIDEQ(key.UserID),
+			apikey.GroupIDEQ(*key.GroupID),
+			apikey.KeyEQ(fields.PreviousKey),
+			apikey.StatusEQ(service.StatusAPIKeyActive),
+			apikey.Or(apikey.ExpiresAtIsNil(), apikey.ExpiresAtGT(now)),
+			apikey.Or(apikey.QuotaLTE(0), entsql.FieldsLT(apikey.FieldQuotaUsed, apikey.FieldQuota)),
+		).SetKey(key.Key)
+	} else if key.Key != "" {
+		// Reject a stale edit so the caller invalidates the credential it actually changed.
+		builder.Where(apikey.KeyEQ(key.Key))
+	}
 	if fields.Name {
 		builder.SetName(key.Name)
 	}
@@ -336,7 +352,7 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		return err
 	}
 	if affected == 0 {
-		// 更新影响行数为 0，说明记录不存在或已被软删除。
+		// 记录不存在、已软删除或不再满足轮换条件。
 		return service.ErrAPIKeyNotFound
 	}
 

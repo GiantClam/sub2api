@@ -80,6 +80,8 @@ type APIKeyUpdateFields struct {
 	RateLimitUsage bool
 	// IPRules 覆盖 ip_whitelist 与 ip_blacklist。
 	IPRules bool
+	// PreviousKey 仅用于轮换，非空时要求旧凭证仍匹配才能写入新凭证。
+	PreviousKey string `json:"-"`
 }
 
 // IsEmpty 报告该次 Update 是否不写任何列。
@@ -303,6 +305,7 @@ type APIKeyService struct {
 	authNegativeCacheL1       *ristretto.Cache
 	authCfg                   apiKeyAuthCacheConfig
 	authGroup                 singleflight.Group
+	rotatedKeyDigests         sync.Map // SHA-256 only, retained until stale cache entries expire
 	authLookupSlots           chan struct{}
 	authLookupTotal           atomic.Uint64
 	authLookupRejected        atomic.Uint64

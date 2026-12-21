@@ -317,6 +317,36 @@ func (h *APIKeyHandler) Delete(c *gin.Context) {
 	response.Success(c, gin.H{"message": "API key deleted successfully"})
 }
 
+// Rotate replaces the current API key credential.
+// POST /api/v1/keys/:id/rotate
+func (h *APIKeyHandler) Rotate(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok || subject.UserID <= 0 {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	id, err := strconv.ParseUint(c.Param("id"), 10, 63)
+	if err != nil || id == 0 {
+		response.BadRequest(c, "Invalid key ID")
+		return
+	}
+	var req struct {
+		GroupID          int64  `json:"group_id" binding:"required,gt=0"`
+		CurrentKeySHA256 string `json:"current_key_sha256"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid API key rotation request")
+		return
+	}
+	key, err := h.apiKeyService.Rotate(c.Request.Context(), int64(id), subject.UserID, req.GroupID, req.CurrentKeySHA256)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"id": key.ID, "key": key.Key, "group_id": key.GroupID})
+}
+
 // GetAvailableGroups 获取用户可以绑定的分组列表
 // GET /api/v1/groups/available
 func (h *APIKeyHandler) GetAvailableGroups(c *gin.Context) {

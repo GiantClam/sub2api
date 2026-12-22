@@ -629,6 +629,47 @@ func TestClaude55ResponsesSignedThinkingBufferedAndStreamed(t *testing.T) {
 	}
 }
 
+func TestClaude56MappedReasoningRequest(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
+			t.Run(model+path, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				chat := path == "/v1/chat/completions"
+				body := `{"model":"alias","input":"hello","reasoning":{"effort":"high"},"top_p":1}`
+				if chat {
+					body = `{"model":"alias","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"high","stream":true,"temperature":1,"top_p":1,"top_k":10,"thinking":{"type":"enabled","budget_tokens":10240}}`
+				}
+				c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+				upstream := &anthropicHTTPUpstreamRecorder{resp: &http.Response{
+					StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(namespaceToolAnthropicStream())),
+				}}
+				svc := &GatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+				account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+					Credentials: map[string]any{"api_key": "fixture-key", "model_mapping": map[string]any{"alias": model}}}
+				forward := svc.ForwardAsResponses
+				if chat {
+					forward = svc.ForwardAsChatCompletions
+				}
+				result, err := forward(context.Background(), c, account, []byte(body), nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
+				require.Equal(t, "adaptive", gjson.GetBytes(upstream.lastBody, "thinking.type").String())
+				require.Equal(t, "high", gjson.GetBytes(upstream.lastBody, "output_config.effort").String())
+				require.False(t, gjson.GetBytes(upstream.lastBody, "thinking.budget_tokens").Exists())
+				require.False(t, gjson.GetBytes(upstream.lastBody, "temperature").Exists())
+				require.False(t, gjson.GetBytes(upstream.lastBody, "top_p").Exists())
+				require.False(t, gjson.GetBytes(upstream.lastBody, "top_k").Exists())
+				if chat {
+					require.Contains(t, rec.Body.String(), "[DONE]")
+				}
+			})
+		}
+	}
+}
+
 func TestClaude55BridgeUsesMappedModelBeforeThinkingConversion(t *testing.T) {
 	for _, model := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
 		for _, chat := range []bool{false, true} {
@@ -669,4 +710,33 @@ func TestClaude55BridgeUsesMappedModelBeforeThinkingConversion(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestHandleResponsesBufferedStreamingResponse_ThinkingTokensBecomeReasoningTokens(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+
+	resp := &http.Response{
+		Header: http.Header{"x-request-id": []string{"rid_buffered_thinking"}},
+		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"id":"msg_t","type":"message","role":"assistant","content":[],"model":"claude-sonnet-4.5","stop_reason":"","usage":{"input_tokens":12,"output_tokens":1}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`,
+			``,
+			`event: message_delta`,
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":120,"output_tokens_details":{"thinking_tokens":40}}}`,
+			``,
+		}, "\n"))),
+	}
+
+	result, err := (&GatewayService{}).handleResponsesBufferedStreamingResponse(resp, c, "claude-sonnet-4.5", "claude-sonnet-4.5", nil, time.Now(), apicompat.ResponsesClientToolMapping{})
+	require.NoError(t, err)
+	require.Equal(t, 120, result.Usage.OutputTokens)
+	require.Equal(t, int64(120), gjson.Get(rec.Body.String(), "usage.output_tokens").Int())
+	require.Equal(t, int64(40), gjson.Get(rec.Body.String(), "usage.output_tokens_details.reasoning_tokens").Int())
 }

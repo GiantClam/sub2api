@@ -136,6 +136,10 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	}
 
 	// 10. Build and send the request, recovering a concurrent token rotation once.
+	timing := newClaudeCCTiming(c, mappedModel, clientStream, startTime)
+	if timing != nil {
+		defer timing.finish()
+	}
 	var upstreamReq *http.Request
 	var forwardedBody []byte
 	var resp *http.Response
@@ -145,6 +149,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		releaseUpstreamCtx()
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
+		}
+		if timing != nil {
+			upstreamReq = timing.request(upstreamReq)
 		}
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
 		if err != nil {
@@ -166,6 +173,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 		break
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if timing != nil {
+		timing.mark(&timing.ready)
+	}
 
 	// Bill the final Anthropic effort after conversion and account normalization.
 	// For example, OpenAI xhigh is forwarded as output_config.effort=max.
@@ -253,7 +263,7 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	var handleErr error
 	if clientStream {
 		writerSizeBeforeStream := c.Writer.Size()
-		result, handleErr = s.handleCCStreamingFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime)
+		result, handleErr = s.handleCCStreamingFromAnthropic(resp, c, originalModel, mappedModel, reasoningEffort, startTime, timing)
 		var sseErr *sseStreamErrorEventError
 		switch {
 		case errors.As(handleErr, &sseErr):
@@ -480,7 +490,12 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	mappedModel string,
 	reasoningEffort *string,
 	startTime time.Time,
+	diagnostics ...*claudeCCTiming,
 ) (*ForwardResult, error) {
+	var timing *claudeCCTiming
+	if len(diagnostics) > 0 {
+		timing = diagnostics[0]
+	}
 	observer := beginUpstreamResponseModelObservation(c)
 	requestID := resp.Header.Get("x-request-id")
 
@@ -537,12 +552,18 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		if _, err := fmt.Fprint(c.Writer, out); err != nil {
 			return true // client disconnected
 		}
+		if timing != nil {
+			timing.written(chunk)
+		}
 		return false
 	}
 
 	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) {
 		if event == nil {
 			return
+		}
+		if timing != nil {
+			timing.event(event)
 		}
 		if event.Type == "ping" {
 			if stream.clientDisconnected {
@@ -590,6 +611,9 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			}
 		}
 		c.Writer.Flush()
+		if timing != nil && timing.wroteText {
+			timing.mark(&timing.flush)
+		}
 	}
 
 	for {
@@ -597,8 +621,16 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		if !ok {
 			break
 		}
+		if timing != nil {
+			timing.mark(&timing.line)
+		}
 		// 与缓冲路径一致：接受 SSE 紧凑格式（冒号后无空格，#4653 同根因）。
 		if _, ok := extractOpenAISSEEventLine(line); !ok {
+			if timing != nil {
+				if _, isData := extractOpenAISSEDataLine(line); isData {
+					timing.orphan++
+				}
+			}
 			continue
 		}
 
@@ -621,6 +653,9 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 		for _, payload := range restored[:n] {
 			var event apicompat.AnthropicStreamEvent
 			if err := json.Unmarshal(payload, &event); err != nil {
+				if timing != nil {
+					timing.badJSON++
+				}
 				continue
 			}
 
@@ -667,6 +702,9 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	// Write [DONE] marker
 	fmt.Fprint(c.Writer, "data: [DONE]\n\n") //nolint:errcheck
 	c.Writer.Flush()
+	if timing != nil && timing.wroteText {
+		timing.mark(&timing.flush)
+	}
 
 	return resultWithUsage(), nil
 }
